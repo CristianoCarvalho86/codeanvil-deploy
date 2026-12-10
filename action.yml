@@ -1,0 +1,105 @@
+name: CodeAnvil deploy
+description: Constroi a imagem (amd64), envia-a ao CodeAnvil com o token OIDC do GitHub e pede o deploy. Sem segredos para copiar.
+inputs:
+  site:
+    description: O slug do site no CodeAnvil.
+    required: true
+  context:
+    description: Pasta do contexto do docker build.
+    required: false
+    default: .
+  dockerfile:
+    description: Caminho do Dockerfile.
+    required: false
+    default: Dockerfile
+  api:
+    description: URL base da API do CodeAnvil.
+    required: false
+    default: https://api.codeanvil.dev
+runs:
+  using: composite
+  steps:
+    - name: Construir, enviar e pedir o deploy
+      shell: bash
+      env:
+        SITE: ${{ inputs.site }}
+        CONTEXT: ${{ inputs.context }}
+        DOCKERFILE: ${{ inputs.dockerfile }}
+        CODEANVIL_API: ${{ inputs.api }}
+        AUDIENCE: https://codeanvil.dev
+      run: |
+        set -euo pipefail
+        fail() { echo "::error title=CodeAnvil::$1"; exit 1; }
+        [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] \
+          || fail "Falta 'permissions: id-token: write' no job do workflow."
+        command -v zstd >/dev/null || fail "O comando zstd nao existe neste runner."
+
+        # Cada chamada ao CodeAnvil gasta um token: pede-se um novo para cada uma.
+        oidc_token() {
+          curl -fsS -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUDIENCE}" | jq -r '.value' \
+            || fail "O GitHub nao deu o token OIDC."
+        }
+        
+        work="$(mktemp -d)"
+        trap 'rm -rf "${work}"' EXIT
+        tag="codeanvil-build:${GITHUB_SHA}"
+
+        echo "::group::Build (linux/amd64)"
+        docker build --platform linux/amd64 -f "${DOCKERFILE}" -t "${tag}" "${CONTEXT}" \
+          || fail "O docker build falhou."
+        echo "::endgroup::"
+
+        echo "::group::Empacotar"
+        docker save "${tag}" | zstd -T0 -19 -q -o "${work}/image.tar.zst" \
+          || fail "Nao consegui empacotar a imagem."
+        sha="$(sha256sum "${work}/image.tar.zst" | cut -d' ' -f1)"
+        echo "sha256: ${sha}  ($(du -h "${work}/image.tar.zst" | cut -f1))"
+        echo "::endgroup::"
+
+        echo "::group::Pedir o envio"
+        token="$(oidc_token)"; echo "::add-mask::${token}"
+        grant="${work}/grant.json"
+        code="$(curl -sS -o "${grant}" -w '%{http_code}' -X POST "${CODEANVIL_API}/deploy/v1/github/upload" \
+          -H "Authorization: Bearer ${token}" -H 'Content-Type: application/json' \
+          -d "$(jq -nc --arg site "${SITE}" --arg sha "${sha}" '{site:$site,sha256:$sha}')")"
+        case "${code}" in
+          200) ;;
+          401) fail "O CodeAnvil recusou a identidade (401). Confirma o slug '${SITE}', o environment 'production' e o ramo principal; se tudo estiver certo, fala com o suporte." ;;
+          503) fail "O armazenamento do CodeAnvil esta indisponivel (503). Tenta de novo daqui a pouco." ;;
+          *)   fail "Pedido de envio recusado (HTTP ${code}): $(jq -r '.error_code // .title // empty' "${grant}" 2>/dev/null)" ;;
+        esac
+        key="$(jq -r '.key' "${grant}")"
+        url="$(jq -r '.url' "${grant}")"
+        max="$(jq -r '.maxBytes' "${grant}")"
+        size="$(stat -c %s "${work}/image.tar.zst")"
+        [ "${size}" -le "${max}" ] || fail "A imagem empacotada tem ${size} bytes e o limite e ${max}. Reduz a imagem."
+        echo "::endgroup::"
+
+        echo "::group::Enviar para o bucket"
+        # Os campos do presigned POST vao primeiro, na ordem em que vieram; o ficheiro vai por ultimo (o S3 exige-o).
+        args=()
+        while IFS=$'\t' read -r k v; do args+=(--form-string "${k}=${v}"); done \
+          < <(jq -r '.fields | to_entries[] | [.key, .value] | @tsv' "${grant}")
+        code="$(curl -sS -o "${work}/upload.out" -w '%{http_code}' "${url}" "${args[@]}" -F "file=@${work}/image.tar.zst")"
+        [ "${code}" = "204" ] || [ "${code}" = "200" ] || [ "${code}" = "201" ] \
+          || fail "O envio para o bucket falhou (HTTP ${code})."
+        echo "::endgroup::"
+
+        echo "::group::Pedir o deploy"
+        token="$(oidc_token)"; echo "::add-mask::${token}"
+        resp="${work}/deploy.json"
+        code="$(curl -sS -o "${resp}" -w '%{http_code}' -X POST "${CODEANVIL_API}/deploy/v1/github" \
+          -H "Authorization: Bearer ${token}" -H 'Content-Type: application/json' \
+          -d "$(jq -nc --arg site "${SITE}" --arg key "${key}" --arg sha "${sha}" '{site:$site,imageKey:$key,sha256:$sha}')")"
+        case "${code}" in
+          202) ;;
+          401) fail "O CodeAnvil recusou o deploy (401)." ;;
+          503) fail "O armazenamento do CodeAnvil esta indisponivel (503)." ;;
+          *)   fail "Deploy recusado (HTTP ${code}): $(jq -r '.errors // .error_code // .title // empty' "${resp}" 2>/dev/null)" ;;
+        esac
+        id="$(jq -r '.deploymentId' "${resp}")"
+        echo "::endgroup::"
+        echo "Deploy aceite. deploymentId: ${id}"
+        echo "### CodeAnvil: deploy aceite" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+        echo "Site \`${SITE}\`, deploymentId \`${id}\`. O resultado fica no painel do CodeAnvil." >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
